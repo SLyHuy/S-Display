@@ -10,7 +10,7 @@ struct MenuPanelView: View {
                 Spacer()
                 Button {
                     model.registry.refresh()
-                    model.brightness.refreshVisibleValues()
+                    model.brightness.refreshVisibleValues(reprobeSoftware: true)
                 } label: {
                     Image(systemName: "arrow.clockwise")
                 }

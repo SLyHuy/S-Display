@@ -34,6 +34,7 @@ final class BrightnessService {
     @ObservationIgnored private var asleep = false
     @ObservationIgnored private var wakeTask: Task<Void, Never>?
     @ObservationIgnored private var pollTask: Task<Void, Never>?
+    @ObservationIgnored private var ddcRetryTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var workspaceObservers: [NSObjectProtocol] = []
 
     init(registry: DisplayRegistry) {
@@ -149,8 +150,9 @@ final class BrightnessService {
         syncFollowers(toLeader: leaderValue)
     }
 
-    /// Refreshes live hardware readings when the menu panel opens.
-    func refreshVisibleValues() {
+    /// Refreshes live hardware readings when the menu panel opens, and optionally re-probes
+    /// DDC/CI for external displays that previously fell back to software dimming.
+    func refreshVisibleValues(reprobeSoftware: Bool = false) {
         let leaderUUID = syncLeader?.uuid
         for display in registry.displays where display.isViewable && !activeDragUUIDs.contains(display.uuid) {
             switch methods[display.uuid] {
@@ -171,7 +173,11 @@ final class BrightnessService {
                         self.handleObservedLeaderValue(current)
                     }
                 }
-            case .software, nil:
+            case .software:
+                if reprobeSoftware, !display.isBuiltin {
+                    reprobeDDCOnce(for: display)
+                }
+            case nil:
                 break
             }
         }
@@ -187,6 +193,7 @@ final class BrightnessService {
             if let oldID = probedDisplayIDs.removeValue(forKey: uuid) {
                 dimmer.restore(displayID: oldID)
             }
+            cancelDDCRetry(for: uuid)
             ddc.invalidate(uuid: uuid)
             methods[uuid] = nil
             values[uuid] = nil
@@ -237,6 +244,7 @@ final class BrightnessService {
         pollTask = nil
         wakeTask?.cancel()
         wakeTask = nil
+        cancelAllDDCRetries()
         dimmer.restoreAll()
     }
 
@@ -343,6 +351,7 @@ final class BrightnessService {
     private func probeExternal(_ display: DisplayInfo) {
         let uuid = display.uuid
         guard !probing.contains(uuid) else { return }
+        cancelDDCRetry(for: uuid)
         probing.insert(uuid)
 
         Task { [weak self] in
@@ -355,28 +364,108 @@ final class BrightnessService {
             self.probedDisplayIDs[uuid] = fresh.id
 
             if let result {
-                self.methods[uuid] = .ddc
-                self.values[uuid] = result.current
-                Log.brightness.info("\(fresh.name, privacy: .public): DDC brightness \(Int((result.current * 100).rounded()))% (max \(result.maxValue))")
+                self.upgradeToDDC(result, for: fresh, fromRetry: false)
             } else {
                 self.methods[uuid] = .software
                 let saved = Preferences.softwareBrightness[uuid] ?? 1.0
                 self.values[uuid] = saved
                 self.dimmer.apply(brightness: saved, to: fresh.id)
                 Log.brightness.info("\(fresh.name, privacy: .public): DDC unavailable; using software dimming")
+                self.applyInitialSync(for: fresh)
+                self.scheduleDDCRetries(for: fresh)
             }
+        }
+    }
 
-            guard self.syncEnabled else { return }
-            if self.isSyncLeader(fresh), let leaderValue = self.values[uuid] {
-                self.lastLeaderValue = leaderValue
-                self.syncFollowers(toLeader: leaderValue)
-            } else if let leaderValue = self.leaderBrightness(refreshFromHardware: false) {
-                let target = BrightnessSync.syncedBrightness(leader: leaderValue, offset: self.offset(for: fresh))
-                if BrightnessSync.shouldApply(current: self.values[uuid], target: target) {
-                    self.applyBrightness(target, to: fresh, updateCalibration: false, persist: false)
+    /// Silently retries DDC/CI in the background after an initial probe fails, so monitors whose
+    /// I2C bus needs a few seconds to come up after wake or BlackOut turn-on upgrade out of software mode.
+    private func scheduleDDCRetries(for display: DisplayInfo) {
+        let uuid = display.uuid
+        let expectedID = display.id
+        cancelDDCRetry(for: uuid)
+        ddcRetryTasks[uuid] = Task { [weak self] in
+            defer { if !Task.isCancelled { self?.ddcRetryTasks[uuid] = nil } }
+            for delay in BrightnessSync.ddcRetryDelays {
+                try? await Task.sleep(for: delay)
+                guard !Task.isCancelled, let self, !self.asleep else { return }
+                guard self.methods[uuid] == .software,
+                      let current = self.registry.display(uuid: uuid),
+                      current.id == expectedID else { return }
+                if let result = await self.ddc.probe(display: current) {
+                    guard !Task.isCancelled,
+                          self.methods[uuid] == .software,
+                          let fresh = self.registry.display(uuid: uuid),
+                          fresh.id == expectedID else { return }
+                    if self.activeDragUUIDs.contains(uuid) {
+                        try? await Task.sleep(for: .milliseconds(500))
+                        guard !Task.isCancelled,
+                              !self.activeDragUUIDs.contains(uuid),
+                              self.methods[uuid] == .software,
+                              let latest = self.registry.display(uuid: uuid),
+                              latest.id == expectedID else { continue }
+                        self.upgradeToDDC(result, for: latest, fromRetry: true)
+                    } else {
+                        self.upgradeToDDC(result, for: fresh, fromRetry: true)
+                    }
+                    return
                 }
             }
         }
+    }
+
+    private func reprobeDDCOnce(for display: DisplayInfo) {
+        let uuid = display.uuid
+        let expectedID = display.id
+        guard !probing.contains(uuid) else { return }
+        cancelDDCRetry(for: uuid)
+        ddcRetryTasks[uuid] = Task { [weak self] in
+            defer { if !Task.isCancelled { self?.ddcRetryTasks[uuid] = nil } }
+            guard let self, !self.asleep else { return }
+            guard let result = await self.ddc.probe(display: display) else { return }
+            guard !Task.isCancelled,
+                  !self.activeDragUUIDs.contains(uuid),
+                  self.methods[uuid] == .software,
+                  let fresh = self.registry.display(uuid: uuid),
+                  fresh.id == expectedID else { return }
+            self.upgradeToDDC(result, for: fresh, fromRetry: true)
+        }
+    }
+
+    private func upgradeToDDC(_ result: DDCProbeResult, for display: DisplayInfo, fromRetry: Bool) {
+        let uuid = display.uuid
+        dimmer.restore(displayID: display.id)
+        methods[uuid] = .ddc
+        values[uuid] = result.current
+        let percent = Int((result.current * 100).rounded())
+        if fromRetry {
+            Log.brightness.info("\(display.name, privacy: .public): DDC became available on retry (\(percent)%, max \(result.maxValue))")
+        } else {
+            Log.brightness.info("\(display.name, privacy: .public): DDC brightness \(percent)% (max \(result.maxValue))")
+        }
+        applyInitialSync(for: display)
+    }
+
+    private func applyInitialSync(for display: DisplayInfo) {
+        guard syncEnabled else { return }
+        let uuid = display.uuid
+        if isSyncLeader(display), let leaderValue = values[uuid] {
+            lastLeaderValue = leaderValue
+            syncFollowers(toLeader: leaderValue)
+        } else if let leaderValue = leaderBrightness(refreshFromHardware: false) {
+            let target = BrightnessSync.syncedBrightness(leader: leaderValue, offset: offset(for: display))
+            if BrightnessSync.shouldApply(current: values[uuid], target: target) {
+                applyBrightness(target, to: display, updateCalibration: false, persist: false)
+            }
+        }
+    }
+
+    private func cancelDDCRetry(for uuid: String) {
+        ddcRetryTasks.removeValue(forKey: uuid)?.cancel()
+    }
+
+    private func cancelAllDDCRetries() {
+        for task in ddcRetryTasks.values { task.cancel() }
+        ddcRetryTasks.removeAll()
     }
 
     private func updateNativeLeaderObserver() {
@@ -424,13 +513,17 @@ final class BrightnessService {
         asleep = true
         wakeTask?.cancel()
         wakeTask = nil
+        cancelAllDDCRetries()
     }
 
     private func noteWake() {
         asleep = false
-        dimmer.resetBaselines()
+        // Restore any S-Display software dimming before clearing baselines so a dimmed LUT
+        // can never be recaptured as the new 100% baseline after wake.
+        dimmer.restoreAll()
         ddc.invalidateAll()
         probedDisplayIDs.removeAll()
+        cancelAllDDCRetries()
         wakeTask?.cancel()
         // Monitors often take ~2 s after wake before their DDC I2C bus responds.
         wakeTask = Task { [weak self] in

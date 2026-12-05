@@ -13,6 +13,7 @@ final class SoftwareDimmer {
     }
 
     private var baselines: [CGDirectDisplayID: GammaTable] = [:]
+    private var formulaDimmed: Set<CGDirectDisplayID> = []
 
     func apply(brightness normalized: Double, to displayID: CGDirectDisplayID) {
         let clamped = BrightnessSync.clamp(normalized)
@@ -23,10 +24,12 @@ final class SoftwareDimmer {
 
         let baseline = baselines[displayID] ?? captureBaseline(for: displayID)
         guard let baseline else {
+            formulaDimmed.insert(displayID)
             let gain = BrightnessSync.softwareGammaGain(for: clamped)
             CGSetDisplayTransferByFormula(displayID, 0, gain, 1, 0, gain, 1, 0, gain, 1)
             return
         }
+        formulaDimmed.remove(displayID)
         baselines[displayID] = baseline
 
         let gain = BrightnessSync.softwareGammaGain(for: clamped)
@@ -37,19 +40,22 @@ final class SoftwareDimmer {
     }
 
     func restore(displayID: CGDirectDisplayID) {
-        guard let baseline = baselines.removeValue(forKey: displayID) else { return }
-        CGSetDisplayTransferByTable(displayID, UInt32(baseline.red.count), baseline.red, baseline.green, baseline.blue)
+        if let baseline = baselines.removeValue(forKey: displayID) {
+            CGSetDisplayTransferByTable(displayID, UInt32(baseline.red.count), baseline.red, baseline.green, baseline.blue)
+        }
+        if formulaDimmed.remove(displayID) != nil {
+            CGSetDisplayTransferByFormula(displayID, 0, 1, 1, 0, 1, 1, 0, 1, 1)
+        }
     }
 
+    /// Restores every display dimmed by S-Display back to its pre-dimming transfer table and clears cached baselines.
     func restoreAll() {
         for displayID in Array(baselines.keys) {
             restore(displayID: displayID)
         }
-    }
-
-    /// Discards cached baselines after sleep/wake so fresh post-wake ColorSync tables are captured.
-    func resetBaselines() {
-        baselines.removeAll()
+        for displayID in Array(formulaDimmed) {
+            restore(displayID: displayID)
+        }
     }
 
     private func captureBaseline(for displayID: CGDirectDisplayID) -> GammaTable? {
