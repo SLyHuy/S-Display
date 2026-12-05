@@ -73,6 +73,13 @@ struct BrightnessLogicTests {
         #expect(mid > BrightnessSync.softwareGammaFloor && mid < 1.0)
     }
 
+    @Test func ddcRetryBackoffHasMultiplePositiveSteps() {
+        #expect(BrightnessSync.ddcRetryDelays.count >= 2)
+        for delay in BrightnessSync.ddcRetryDelays {
+            #expect(delay > .zero)
+        }
+    }
+
     @Test func ddcPacketsHaveValidChecksums() {
         let get = DDCProtocol.getLuminancePacket()
         #expect(get == [0x82, 0x01, 0x10, 0xAC])

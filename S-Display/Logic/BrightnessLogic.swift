@@ -30,6 +30,10 @@ enum BrightnessSync {
     /// Minimum gamma multiplier for software dimming so the panel never goes completely pitch black.
     static let softwareGammaFloor: Float = 0.15
 
+    /// Backoff delays for retrying DDC/CI after an initial probe fails on an external display.
+    /// Monitors often need 1–5 s after wake, hot-plug, or BlackOut turn-on before their I2C bus responds.
+    static let ddcRetryDelays: [Duration] = [.milliseconds(1500), .seconds(3), .seconds(5)]
+
     /// Picks the primary display that drives synced brightness for all other displays:
     /// built-in display first (since macOS keyboard brightness keys control it),
     /// otherwise the macOS Main display, otherwise the first viewable display.
